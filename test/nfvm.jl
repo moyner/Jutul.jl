@@ -1,6 +1,8 @@
 using Test
 using Jutul
 using StaticArrays
+using LinearAlgebra
+using ForwardDiff
 import Jutul.NFVM as NFVM
 
 @testset "triplets" begin
@@ -167,4 +169,89 @@ import Jutul.NFVM as NFVM
             @test trip_w_2d ≈ trip_w_3d[1:2]
         end
     end
+end
+
+@testset "NFVM flux scaling and remapping" begin
+    function nonlinear_discretization(scale; scheme = :ntpfa)
+        left = NFVM.NFVMLinearDiscretization(1, 2, -3scale, scale, [(3, 2scale)])
+        right = NFVM.NFVMLinearDiscretization(1, 2, -scale, 4scale, [(4, -3scale)])
+        return NFVM.NFVMNonLinearDiscretization(left, right; scheme = scheme)
+    end
+    pressure = [10.0, 8.0, 7.0, 9.0]
+    mapper = Jutul.FiniteVolumeGlobalMap([4, 1, 3, 2], [1])
+    incomplete = Jutul.FiniteVolumeGlobalMap([1, 2], [1])
+    for scheme in (:ntpfa, :nmpfa)
+        disc = nonlinear_discretization(1.0; scheme = scheme)
+        flux = NFVM.evaluate_flux(pressure, disc, 1)
+        jacobian = ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, disc, 1), pressure)
+        traced = Jutul.ST.create_advec(pressure)
+        @test Jutul.ST.value(NFVM.evaluate_flux(traced, disc, 1)) ≈ flux
+        @test iszero(Jutul.ST.value(NFVM.evaluate_flux(Jutul.ST.create_advec(zeros(4)), disc, 1)))
+        for scale in (1.0e-14, 1.0e14)
+            scaled = nonlinear_discretization(scale; scheme = scheme)
+            @test NFVM.evaluate_flux(pressure, scaled, 1) / scale ≈ flux
+            @test ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, scaled, 1), pressure) / scale ≈ jacobian
+        end
+        @test all(isfinite, ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, disc, 1), zeros(4)))
+        @test all(isfinite, ForwardDiff.hessian(p -> NFVM.evaluate_flux(p, disc, 1), zeros(4)))
+        remapped = Jutul.subdiscretization(disc, nothing, mapper, 1)
+        @test NFVM.evaluate_flux(pressure[mapper.cells], remapped, 1) ≈ flux
+        @test_throws KeyError Jutul.subdiscretization(disc, nothing, incomplete, 1)
+    end
+    disc = nonlinear_discretization(1.0)
+    linear = NFVM.merge_to_avgmpfa(disc.ft_left, disc.ft_right)
+    @test NFVM.evaluate_flux(ones(4), linear, 1) == 0
+    @test_throws KeyError Jutul.subdiscretization(linear, nothing, incomplete, 1)
+    remapped = Jutul.subdiscretization(linear, nothing, mapper, 1)
+    @test NFVM.evaluate_flux(pressure[mapper.cells], remapped, 1) ≈ NFVM.evaluate_flux(pressure, linear, 1)
+
+    fallback = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
+    remapped = Jutul.subdiscretization(fallback, nothing, mapper, 1)
+    @test NFVM.evaluate_flux(Float32.(pressure[mapper.cells]), remapped, 1) === -4.0f0
+    average = NFVM.merge_to_avgmpfa(fallback, fallback)
+    @test NFVM.evaluate_flux(Float32.(pressure), average, 1) === -4.0f0
+end
+
+@testset "NFVM affine fluxes on skew meshes" begin
+    for dims in ((5, 5), (4, 4, 4))
+        D = length(dims)
+        cartesian = CartesianMesh(dims, ntuple(_ -> 1.0, D))
+        mesh = UnstructuredMesh(cartesian)
+        shear = Matrix{Float64}(I, D, D)
+        shear[1, 2] = 0.25
+        for i in eachindex(mesh.node_points)
+            mesh.node_points[i] = shear * mesh.node_points[i]
+        end
+        tensor = Matrix{Float64}(I, D, D)
+        tensor[1, 1] = 2.0
+        tensor[1, 2] = tensor[2, 1] = 0.3
+        permeability = fill(SMatrix{D, D}(tensor), number_of_cells(mesh))
+        geo = tpfv_geometry(mesh)
+        slope = collect(1.0:D)
+        pressure = vec(slope' * geo.cell_centroids) .+ 10.0
+        function interior(cell)
+            ijk = cell_ijk(cartesian, cell)
+            return all(d -> 1 < ijk[d] < dims[d], 1:D)
+        end
+        faces = filter(1:number_of_faces(mesh)) do face
+            return all(interior, mesh.faces.neighbors[face])
+        end
+        @test !isempty(faces)
+        for scheme in (:avgmpfa, :ntpfa)
+            decomposed = NFVM.ntpfa_decompose_faces(mesh, permeability, scheme; faces = faces, extra_out = true)
+            for (face, (disc, left, right)) in zip(faces, decomposed)
+                @test !isnothing(left) && !isnothing(right)
+                expected = geo.areas[face] * dot(tensor * geo.normals[:, face], slope)
+                @test NFVM.evaluate_flux(pressure, disc, 1) ≈ expected
+                @test NFVM.evaluate_flux(ones(length(pressure)), disc, 1) ≈ 0.0 atol = 1.0e-12
+            end
+        end
+    end
+end
+
+@testset "NFVM candidate normalization" begin
+    center = SVector(1.0, 1.0)
+    points = [SVector(3.0, 1.0), SVector(1.0, 4.0)]
+    @test NFVM.candidate_vectors(center, points; normalize = false) == [point - center for point in points]
+    @test all(isone ∘ norm, NFVM.candidate_vectors(center, points))
 end

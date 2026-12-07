@@ -121,7 +121,7 @@ end
 function candidate_vectors(x_t, x; normalize = true)
     t = similar(x)
     for i in eachindex(x)
-        t[i] = candidate_vectors(x_t, x, i)
+        t[i] = candidate_vectors(x_t, x, i; normalize = normalize)
     end
     return t
 end

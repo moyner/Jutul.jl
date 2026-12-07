@@ -6,7 +6,7 @@ function evaluate_flux(p, hf::NFVMLinearDiscretization{T}, ph::Int) where {T}
     return q
 end
 
-function evaluate_flux(p, nfvm, ph::Int)
+function evaluate_flux(p, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = nothing)
     L = nfvm.ft_left
     R = nfvm.ft_right
 
@@ -15,7 +15,21 @@ function evaluate_flux(p, nfvm, ph::Int)
     q_l, r_l = ntpfa_half_flux(p_l, p_r, p, L, ph)
     q_r, r_r = ntpfa_half_flux(p_l, p_r, p, R, ph, -1)
 
-    if nfvm.scheme == :ntpfa
+    if isnothing(weights)
+        weights = nonlinear_flux_weights(r_l, r_r, nfvm.scheme)
+    end
+    μ_l, μ_r = weights
+    return μ_l * q_l - μ_r * q_r
+end
+
+function nonlinear_flux_weights(p, nfvm::NFVMNonLinearDiscretization, ph::Int)
+    r_l = compute_r(p, nfvm.ft_left, ph)
+    r_r = -compute_r(p, nfvm.ft_right, ph)
+    return nonlinear_flux_weights(r_l, r_r, nfvm.scheme)
+end
+
+function nonlinear_flux_weights(r_l, r_r, scheme::Symbol)
+    if scheme == :ntpfa
         r_lw = r_l
         r_rw = r_r
     else
@@ -24,15 +38,22 @@ function evaluate_flux(p, nfvm, ph::Int)
         r_rw = abs(r_r)
     end
     r_total = r_lw + r_rw
-    if abs(r_total) < 1.0e-10
+    # A dimensional cutoff makes the scheme depend on permeability units.
+    if iszero_flux_weight(r_total)
         μ_l = μ_r = 0.5
     else
         μ_l = r_rw / r_total
         μ_r = r_lw / r_total
     end
 
-    q = μ_l * q_l - μ_r * q_r
-    return q
+    return (μ_l, μ_r)
+end
+
+iszero_flux_weight(x) = iszero(x)
+
+function iszero_flux_weight(x::Jutul.ForwardDiff.Dual)
+    # ForwardDiff.iszero also checks derivatives. Only the value selects weights.
+    return iszero_flux_weight(Jutul.ForwardDiff.value(x))
 end
 
 @inline function ntpfa_half_flux(p_l, p_r, p, disc, ph)

@@ -57,7 +57,7 @@ function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretiz
     function merge_in!(next, x)
         for el in x.mpfa
             c, v = el
-            v /= 2.0
+            v /= 2
             if haskey(next, c)
                 next[c] += v
             else
@@ -75,7 +75,7 @@ function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretiz
     for (c, v) in pairs(next)
         push!(mpfa, (c, v))
     end
-    T_l = (a.T_left + b.T_left) / 2.0
-    T_r = (a.T_right + b.T_right) / 2.0
+    T_l = (a.T_left + b.T_left) / 2
+    T_r = (a.T_right + b.T_right) / 2
     return NFVMLinearDiscretization(l, r, T_l, T_r, mpfa)
 end

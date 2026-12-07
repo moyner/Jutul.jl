@@ -105,11 +105,11 @@ function NFVMLinearDiscretization(t_tpfa::Real; left, right)
     # Fallback constructor - essentially just a two-point flux with extra steps.
     t_r = t_tpfa
     t_l = -t_tpfa
-    t_mpfa = Tuple{Int, Float64}[]
+    t_mpfa = Tuple{Int, typeof(t_tpfa)}[]
     return NFVMLinearDiscretization(left, right, t_l, t_r, t_mpfa)
 end
 
-function NFVMLinearDiscretization(decomp; left, right)
+function NFVMLinearDiscretization(decomp; left, right, multiplier = 1.0)
     t_l = two_point_trans(decomp, left)
     t_r = two_point_trans(decomp, right)
 
@@ -121,6 +121,7 @@ function NFVMLinearDiscretization(decomp; left, right)
         sgn = -1
         t_r += w_tot
     end
+    sgn *= multiplier
     t_mpfa = remainder_trans(decomp, left, right, sgn)
     t_l *= sgn
     t_r *= sgn
@@ -140,21 +141,15 @@ function Jutul.discretization_stencil(d::NFVMLinearDiscretization, ::Cells)
     return cells
 end
 
-function Jutul.subdiscretization(d::NFVMLinearDiscretization, subg, mapper::Jutul.FiniteVolumeGlobalMap, face)
+function Jutul.subdiscretization(d::NFVMLinearDiscretization{T}, subg, mapper::Jutul.FiniteVolumeGlobalMap, face) where {T}
     (; left, right, T_left, T_right) = d
     t_mpfa = d.mpfa
-    gmap = mapper.global_to_local
-
-    t_mpfa_new = Tuple{Int, Float64}[]
+    t_mpfa_new = Tuple{Int, T}[]
     for tm in t_mpfa
-        # TODO: This is a bit dangerous - may have missing MPFA connections
         c, trans = tm
-        try
-            new_c = Jutul.local_cell(c, mapper)
-            push!(t_mpfa_new, (new_c, trans))
-        catch
-            continue
-        end
+        # The complete stencil is needed to preserve the flux balance.
+        new_c = Jutul.local_cell(c, mapper)
+        push!(t_mpfa_new, (new_c, trans))
     end
     l_new = Jutul.local_cell(left, mapper)
     r_new = Jutul.local_cell(right, mapper)
@@ -167,10 +162,17 @@ function Jutul.subdiscretization(d::NFVMLinearDiscretization, subg, mapper::Jutu
     )
 end
 
+function Jutul.subdiscretization(d::NFVMNonLinearDiscretization, subg, mapper::Jutul.FiniteVolumeGlobalMap, face)
+    left = Jutul.subdiscretization(d.ft_left, subg, mapper, face)
+    right = Jutul.subdiscretization(d.ft_right, subg, mapper, face)
+    return NFVMNonLinearDiscretization(left, right; scheme = d.scheme)
+end
+
 function ntpfa_decompose_faces(
         G::UnstructuredMesh{D}, perm, scheme::Symbol = :avgmpfa;
         faces = 1:number_of_faces(G),
         tpfa_trans = missing,
+        decomposition_multipliers = nothing,
         extra_out = false
     ) where {D}
     geo = tpfv_geometry(G)
@@ -203,7 +205,11 @@ function ntpfa_decompose_faces(
         l, r = G.faces.neighbors[f]
         left_decompose = ntpfa_decompose_half_face(G, l, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas)
         right_decompose = ntpfa_decompose_half_face(G, r, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas)
-        if isnothing(left_decompose) || isnothing(right_decompose) || scheme == :test_tpfa
+        multiplier = 1.0
+        if !isnothing(decomposition_multipliers)
+            multiplier = decomposition_multipliers[f]
+        end
+        if isnothing(left_decompose) || isnothing(right_decompose) || scheme == :test_tpfa || ismissing(multiplier)
             # A branch for handling fallback to TPFA scheme if something has
             # gone wrong in the decomposition.
             if ismissing(tpfa_trans)
@@ -213,8 +219,9 @@ function ntpfa_decompose_faces(
             l_trans = NFVMLinearDiscretization(T_fallback, left = l, right = r)
             r_trans = NFVMLinearDiscretization(T_fallback, left = l, right = r)
         else
-            l_trans = NFVMLinearDiscretization(left_decompose, left = l, right = r)
-            r_trans = NFVMLinearDiscretization(right_decompose, left = l, right = r)
+            # Fallback transmissibilities already contain the face modifiers.
+            l_trans = NFVMLinearDiscretization(left_decompose; left = l, right = r, multiplier = multiplier)
+            r_trans = NFVMLinearDiscretization(right_decompose; left = l, right = r, multiplier = multiplier)
         end
         if scheme == :avgmpfa || scheme == :mpfa || scheme == :test_tpfa
             disc = merge_to_avgmpfa(l_trans, r_trans)
