@@ -53,6 +53,13 @@ function Base.show(io::IO, ft::NFVMNonLinearDiscretization{T}) where {T}
     end
 end
 
+"""
+    merge_to_avgmpfa(a, b)
+
+Form the arithmetic mean of two linear half-face fluxes. This linear blend
+does not guarantee a discrete maximum principle: strong permeability contrasts
+can produce pressure overshoots or undershoots even with finite reconstructions.
+"""
 function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretization{T}) where {T}
     function merge_in!(next, x)
         for el in x.mpfa
