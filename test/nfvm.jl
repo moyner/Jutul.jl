@@ -255,3 +255,195 @@ end
     @test NFVM.candidate_vectors(center, points; normalize = false) == [point - center for point in points]
     @test all(isone ∘ norm, NFVM.candidate_vectors(center, points))
 end
+
+@testset "NFVM no-flow boundaries and sealed interfaces" begin
+    cartesian = CartesianMesh((6, 6), (6.0, 6.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4 * y, y)
+    end
+    nc = number_of_cells(mesh)
+    permeability = repeat(1.0e-12 .* [2.0, 0.5, 1.0], 1, nc)
+    geometry = tpfv_geometry(mesh)
+    centers = geometry.cell_centroids
+    pressure = vec(1.0e7 .+ 1.0e6 .* (centers[1, :] - 0.5 .* centers[2, :]))
+    # K*grad(p) is parallel to the horizontal no-flow boundaries.
+    exact_gradient = 1.0e-6 .* [1.75, 0.0]
+    faces = filter(1:number_of_faces(mesh)) do f
+        left, right = mesh.faces.neighbors[f]
+        return 1 < cell_ijk(cartesian, left)[1] < 6 &&
+            1 < cell_ijk(cartesian, right)[1] < 6
+    end
+    for scheme in (:avgmpfa, :ntpfa)
+        discretization = NFVM.ntpfa_decompose_faces(mesh, permeability, scheme; faces = faces)
+        for (face, disc) in zip(faces, discretization)
+            expected = geometry.areas[face] * dot(exact_gradient, geometry.normals[:, face])
+            @test NFVM.evaluate_flux(pressure, disc, 1) ≈ expected atol = 1.0e-18
+        end
+    end
+
+    region = [cell_ijk(cartesian, cell)[1] <= 3 for cell in 1:nc]
+    multipliers = [
+        ifelse(region[left] == region[right], 1.0, 0.0)
+            for (left, right) in mesh.faces.neighbors
+    ]
+    pressure = ifelse.(region, 1.0e7, 2.0e7)
+    fallback = compute_face_trans(mesh, permeability) .* multipliers
+    for scheme in (:avgmpfa, :ntpfa)
+        discretization = NFVM.ntpfa_decompose_faces(
+            mesh, permeability, scheme;
+            tpfa_trans = fallback, decomposition_multipliers = multipliers
+        )
+        flux = [NFVM.evaluate_flux(pressure, disc, 1) for disc in discretization]
+        @test maximum(abs, flux) < 1.0e-15
+        for (face, disc) in enumerate(discretization)
+            if multipliers[face] > 0
+                left, _ = mesh.faces.neighbors[face]
+                stencil = Jutul.discretization_stencil(disc, Cells())
+                @test all(cell -> region[cell] == region[left], stencil)
+            end
+        end
+    end
+
+    # Zero-area connections must not couple otherwise independent regions.
+    geometry.areas .*= multipliers
+    for scheme in (:avgmpfa, :ntpfa)
+        discretization = NFVM.ntpfa_decompose_faces(
+            mesh, permeability, scheme; geometry = geometry, tpfa_trans = fallback
+        )
+        flux = [NFVM.evaluate_flux(pressure, disc, 1) for disc in discretization]
+        @test maximum(abs, flux) < 1.0e-15
+        # An explicit conductance can still represent a non-geometric connection.
+        face = findfirst(iszero, multipliers)
+        prescribed = copy(fallback)
+        prescribed[face] = 1.0e-12
+        disc = only(
+            NFVM.ntpfa_decompose_faces(
+                mesh, permeability, scheme; geometry = geometry,
+                tpfa_trans = prescribed, faces = [face]
+            )
+        )
+        left, right = mesh.faces.neighbors[face]
+        @test NFVM.evaluate_flux(pressure, disc, 1) ≈ prescribed[face] * (pressure[right] - pressure[left])
+    end
+end
+
+@testset "NFVM resistive interfaces on skew meshes" begin
+    cartesian = CartesianMesh((6, 6), (6.0, 6.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4 * y, y)
+    end
+    geometry = tpfv_geometry(mesh)
+    nc = number_of_cells(mesh)
+    tensor = 1.0e-12 .* [2.0 0.5; 0.5 1.0]
+    permeability = fill(SMatrix{2, 2}(tensor), nc)
+    slope = 1.0e6 .* [1.0, -0.5]
+    base_pressure = vec(slope' * geometry.cell_centroids) .+ 1.0e7
+    region = [cell_ijk(cartesian, cell)[1] > 3 for cell in 1:nc]
+    interface = [region[left] != region[right] for (left, right) in mesh.faces.neighbors]
+    face = findfirst(interface)
+    left, right = mesh.faces.neighbors[face]
+    normal = geometry.normals[:, face]
+    center = geometry.face_centroids[:, face]
+    d_left = dot(center - geometry.cell_centroids[:, left], normal)
+    d_right = dot(geometry.cell_centroids[:, right] - center, normal)
+    resistance = (d_left + d_right) / dot(normal, tensor * normal)
+    normal_flux = dot(normal, tensor * slope)
+    faces = filter(1:number_of_faces(mesh)) do face
+        left, right = mesh.faces.neighbors[face]
+        return 1 < cell_ijk(cartesian, left)[1] < 6 &&
+            1 < cell_ijk(cartesian, right)[1] < 6
+    end
+    geometric = compute_face_trans(mesh, repeat(1.0e-12 .* [2.0, 0.5, 1.0], 1, nc))
+    for multiplier in (0.001, 0.01, 0.5, 0.9, 1.0)
+        # Constant flux with a pressure jump equal to resistance times flux.
+        jump = (1 / multiplier - 1) * resistance * normal_flux
+        pressure = base_pressure .+ region .* jump
+        multipliers = ifelse.(interface, multiplier, 1.0)
+        for scheme in (:avgmpfa, :ntpfa)
+            discretization = NFVM.ntpfa_decompose_faces(
+                mesh, permeability, scheme; tpfa_trans = geometric .* multipliers,
+                decomposition_multipliers = multipliers
+            )
+            for face in faces
+                expected = geometry.areas[face] * dot(geometry.normals[:, face], tensor * slope)
+                @test NFVM.evaluate_flux(pressure, discretization[face], 1) ≈ expected atol = 1.0e-17
+            end
+        end
+    end
+end
+
+@testset "NFVM resistive harmonic points with permeability contrast" begin
+    normal = normalize(SVector(2.0, 1.0))
+    tangent = SVector(-normal[2], normal[1])
+    center = SVector(0.5, -0.5)
+    x_left = center - 2.0 * normal + tangent
+    x_right = center + 3.0 * normal - 0.5 * tangent
+    K_left = @SMatrix [2.0 0.5; 0.5 1.0]
+    K_right = @SMatrix [1.0 -0.2; -0.2 3.0]
+    tangent_gradient = 0.7 * tangent
+    normal_flux = 1.3
+    function gradient(K)
+        normal_gradient = (normal_flux - dot(normal, K * tangent_gradient)) / dot(normal, K * normal)
+        return tangent_gradient + normal_gradient * normal
+    end
+    gradient_left, gradient_right = gradient(K_left), gradient(K_right)
+    resistance = 2.0 / dot(normal, K_left * normal) + 3.0 / dot(normal, K_right * normal)
+    for multiplier in (0.001, 0.1, 0.5, 1.0)
+        jump = (1 / multiplier - 1) * resistance * normal_flux
+        p_left = 10.0 + dot(gradient_left, x_left - center)
+        p_right = 10.0 + jump + dot(gradient_right, x_right - center)
+        for (K1, x1, K2, x2, n, p1, p2, offset, slope) in (
+                (K_left, x_left, K_right, x_right, normal, p_left, p_right, 10.0, gradient_left),
+                (K_right, x_right, K_left, x_left, -normal, p_right, p_left, 10.0 + jump, gradient_right),
+            )
+            point, weights = NFVM.find_harmonic_average_point(K1, x1, K2, x2, center, n; multiplier = multiplier)
+            @test dot(point - center, normal) ≈ 0.0 atol = 1.0e-14
+            @test sum(weights) ≈ 1.0
+            @test all(>=(0), weights)
+            @test weights[1] * p1 + weights[2] * p2 ≈ offset + dot(slope, point - center)
+        end
+    end
+end
+
+@testset "NFVM resistive points with zero normal permeability" begin
+    K = @SMatrix [2.0 0.5; 0.5 1.0]
+    impermeable = zero(K)
+    left, right = SVector(-1.0, 0.0), SVector(1.0, 0.0)
+    center, normal = SVector(0.0, 0.0), SVector(1.0, 0.0)
+    for (K1, K2) in ((K, impermeable), (impermeable, K))
+        expected = NFVM.find_harmonic_average_point(K1, left, K2, right, center, normal)
+        point, weights = NFVM.find_harmonic_average_point(K1, left, K2, right, center, normal; multiplier = 0.1)
+        @test all(isfinite, point) && all(isfinite, weights)
+        @test (point, weights) == expected
+    end
+end
+
+@testset "NFVM partially sealed coarse faces" begin
+    points = [0.0 1 2 0 1 2 0 1 2; 0.0 0 0 1 1 1 2 2 2]
+    face_nodes = [
+        (2, 5), (5, 8), (5, 6), (1, 4), (4, 7), (1, 2),
+        (2, 3), (3, 6), (6, 9), (7, 8), (8, 9),
+    ]
+    neighbors = [1 1 2 1 1 1 2 2 3 1 3; 2 3 3 0 0 0 0 0 0 0 0]
+    cell_faces = [[1, 2, 4, 5, 6, 10], [1, 3, 7, 8], [2, 3, 9, 11]]
+    face_positions = cumsum(vcat(1, length.(cell_faces)))
+    mesh = UnstructuredMesh(
+        reduce(vcat, cell_faces), face_positions,
+        collect(Iterators.flatten(face_nodes)), collect(1:2:23), points, neighbors
+    )
+    permeability = ones(1, 3)
+    multipliers = [0.0, 1.0, 0.0]
+    fallback = compute_face_trans(mesh, permeability) .* multipliers
+    for scheme in (:avgmpfa, :ntpfa)
+        discretization = NFVM.ntpfa_decompose_faces(
+            mesh, permeability, scheme;
+            tpfa_trans = fallback, decomposition_multipliers = multipliers
+        )
+        flux = [NFVM.evaluate_flux([1.0, 3.0, 2.0], disc, 1) for disc in discretization]
+        @test flux ≈ fallback
+    end
+end

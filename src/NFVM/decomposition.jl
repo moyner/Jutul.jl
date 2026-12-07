@@ -7,7 +7,7 @@ function get_half_face_normal(G, cell, face, normals, areas)
     return sgn * normals[face] * areas[face]
 end
 
-function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas) where {D}
+function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces = nothing, face_multipliers = nothing) where {D}
     # Vector we are going to decompose
     normal = get_half_face_normal(G, cell, face, normals, areas)
     AKn = K[cell] * normal
@@ -18,6 +18,8 @@ function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_c
     K_self = K[cell]
     x_self = cell_centroids[cell]
     for f in G.faces.cells_to_faces[cell]
+        # A topological connection without area supplies no pressure sample.
+        iszero(areas[f]) && continue
         l, r = G.faces.neighbors[f]
         # Don't use left and right, use cell and other.
         if l == cell
@@ -29,18 +31,31 @@ function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_c
         end
         x_f = face_centroids[f]
         n_f = sgn * normals[f]
-        K_other = K[other]
-        x_other = cell_centroids[other]
-        hp, w = find_harmonic_average_point(K_self, x_self, K_other, x_other, x_f, n_f)
+        if !isnothing(closed_faces) && closed_faces[f]
+            hp = find_no_flow_point(K_self, x_self, x_f, n_f)
+            isnothing(hp) && continue
+            other = cell
+            w = (0.5, 0.5)
+        else
+            K_other = K[other]
+            x_other = cell_centroids[other]
+            multiplier = 1.0
+            if !isnothing(face_multipliers) && !ismissing(face_multipliers[f])
+                multiplier = face_multipliers[f]
+            end
+            hp, w = find_harmonic_average_point(K_self, x_self, K_other, x_other, x_f, n_f; multiplier = multiplier)
+        end
         # @info "Harmonic point found" hp w
         push!(cells, other)
         push!(points, hp)
         push!(weights, w)
     end
     for bf in G.boundary_faces.cells_to_faces[cell]
-        # TODO: Something a bit smarter here.
+        iszero(bnd_areas[bf]) && continue
+        hp = find_no_flow_point(K_self, x_self, bnd_face_centroids[bf], bnd_normals[bf])
+        isnothing(hp) && continue
         push!(cells, cell)
-        push!(points, bnd_face_centroids[bf])
+        push!(points, hp)
         push!(weights, (0.5, 0.5))
     end
     # Next, figure out which ones we are going to keep.
@@ -54,11 +69,18 @@ function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_c
         # @assert norm(l_r - AKn)/norm(AKn) < 1e-8 "Mismatch in reconstruction, $l_r != $AKn"
 
         active_weights = map(x -> weights[x], trip)
+        other_cells = map(x -> cells[x], trip)
+        other_cells_weights = map(last, active_weights)
+        has_connection = any(eachindex(trip_w)) do i
+            return other_cells[i] != cell && trip_w[i] * other_cells_weights[i] > 0
+        end
+        # A basis made only from no-flow points cannot resolve an open face.
+        has_connection || return nothing
         out = (
             self = cell,
             self_weights = map(first, active_weights), # Weights for self
-            other_cells_weights = map(last, active_weights), # Weights for other cells
-            other_cells = map(x -> cells[x], trip), # Other cell for each HAP
+            other_cells_weights = other_cells_weights, # Weights for other cells
+            other_cells = other_cells, # Other cell for each HAP
             harmonic_average_points = map(x -> points[x], trip),
             triplet_weights = trip_w,
             Kn = AKn,
@@ -173,21 +195,22 @@ function ntpfa_decompose_faces(
         faces = 1:number_of_faces(G),
         tpfa_trans = missing,
         decomposition_multipliers = nothing,
+        geometry = tpfv_geometry(G),
         extra_out = false
     ) where {D}
-    geo = tpfv_geometry(G)
+    geo = geometry
     areas = geo.areas
     Vec_t = SVector{D, Float64}
     possible_schemes = (:mpfa, :avgmpfa, :ntpfa, :nmpfa, :test_tpfa)
     scheme in possible_schemes || throw(ArgumentError("Scheme must be one of $possible_schemes, was :$scheme"))
 
-    normals = reinterpret(Vec_t, geo.normals)
-    cell_centroids = reinterpret(Vec_t, geo.cell_centroids)
-    face_centroids = reinterpret(Vec_t, geo.face_centroids)
+    normals = reinterpret(Vec_t, convert(Matrix{Float64}, geo.normals))
+    cell_centroids = reinterpret(Vec_t, convert(Matrix{Float64}, geo.cell_centroids))
+    face_centroids = reinterpret(Vec_t, convert(Matrix{Float64}, geo.face_centroids))
 
-    bnd_normals = reinterpret(Vec_t, geo.boundary_normals)
+    bnd_normals = reinterpret(Vec_t, convert(Matrix{Float64}, geo.boundary_normals))
     bnd_areas = geo.boundary_areas
-    bnd_face_centroids = reinterpret(Vec_t, geo.boundary_centroids)
+    bnd_face_centroids = reinterpret(Vec_t, convert(Matrix{Float64}, geo.boundary_centroids))
 
     if perm isa AbstractMatrix
         K = SMatrix{D, D, Float64, D * D}[]
@@ -200,11 +223,27 @@ function ntpfa_decompose_faces(
     end
 
     nf = number_of_faces(G)
+    # A sealed face must be a no-flow boundary in every adjacent stencil.
+    closed_faces = falses(nf)
+    if !isnothing(decomposition_multipliers)
+        for f in 1:nf
+            multiplier = decomposition_multipliers[f]
+            if ismissing(multiplier)
+                closed_faces[f] = !ismissing(tpfa_trans) && iszero(tpfa_trans[f])
+            else
+                closed_faces[f] = iszero(multiplier)
+            end
+        end
+    end
     function ntpfa_trans_for_face(f)
         @assert f <= nf && f > 0 "Face $f not in range 1:$nf"
         l, r = G.faces.neighbors[f]
-        left_decompose = ntpfa_decompose_half_face(G, l, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas)
-        right_decompose = ntpfa_decompose_half_face(G, r, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas)
+        if closed_faces[f] || iszero(areas[f])
+            left_decompose = right_decompose = nothing
+        else
+            left_decompose = ntpfa_decompose_half_face(G, l, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers)
+            right_decompose = ntpfa_decompose_half_face(G, r, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers)
+        end
         multiplier = 1.0
         if !isnothing(decomposition_multipliers)
             multiplier = decomposition_multipliers[f]
@@ -213,13 +252,22 @@ function ntpfa_decompose_faces(
             # A branch for handling fallback to TPFA scheme if something has
             # gone wrong in the decomposition.
             if ismissing(tpfa_trans)
-                error("Unable to use fallback transmissibility if tpfa_trans keyword argument is defaulted.")
+                (closed_faces[f] || iszero(areas[f])) || error("Unable to use fallback transmissibility if tpfa_trans keyword argument is defaulted.")
+                T_fallback = 0.0
+            else
+                T_fallback = tpfa_trans[f]
+                if closed_faces[f]
+                    T_fallback = zero(T_fallback)
+                end
             end
-            T_fallback = tpfa_trans[f]
             l_trans = NFVMLinearDiscretization(T_fallback, left = l, right = r)
             r_trans = NFVMLinearDiscretization(T_fallback, left = l, right = r)
         else
             # Fallback transmissibilities already contain the face modifiers.
+            if 0 < multiplier < 1
+                # Reduced conductance is already included in the HAP weights.
+                multiplier = one(multiplier)
+            end
             l_trans = NFVMLinearDiscretization(left_decompose; left = l, right = r, multiplier = multiplier)
             r_trans = NFVMLinearDiscretization(right_decompose; left = l, right = r, multiplier = multiplier)
         end
