@@ -213,6 +213,14 @@ end
 end
 
 @testset "NFVM callable fields preserve values and AD" begin
+    function evaluate_repeatedly(disc, pressure)
+        field = (cell, phase) -> pressure[cell]
+        total = zero(eltype(pressure))
+        for _ in 1:100
+            total += NFVM.evaluate_flux(field, disc, 1)
+        end
+        return total
+    end
     left = NFVM.NFVMLinearDiscretization(1, 2, -3.0, 1.0, [(3, 2.0)])
     right = NFVM.NFVMLinearDiscretization(1, 2, -1.0, 4.0, [(4, -3.0)])
     pressure = [10.0, 8.0, 7.0, 9.0]
@@ -223,6 +231,8 @@ end
         )
         array_flux(p) = NFVM.evaluate_flux(p, disc, 1)
         callable_flux(p) = NFVM.evaluate_flux((cell, phase) -> p[cell], disc, 1)
+        evaluate_repeatedly(disc, pressure)
+        @test (@allocated evaluate_repeatedly(disc, pressure)) < 1024
         @test callable_flux(pressure) == array_flux(pressure)
         @test ForwardDiff.gradient(callable_flux, pressure) ≈ ForwardDiff.gradient(array_flux, pressure)
         @test ForwardDiff.hessian(callable_flux, pressure) ≈ ForwardDiff.hessian(array_flux, pressure)

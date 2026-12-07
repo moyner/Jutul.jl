@@ -1,4 +1,4 @@
-function evaluate_flux(p, hf::NFVMLinearDiscretization{T}, ph::Int) where {T}
+function evaluate_flux(p::P, hf::NFVMLinearDiscretization{T}, ph::Int) where {P, T}
     p_l, p_r = cell_pair_pressures(p, hf, ph)
     T_l = hf.T_left
     T_r = hf.T_right
@@ -6,7 +6,7 @@ function evaluate_flux(p, hf::NFVMLinearDiscretization{T}, ph::Int) where {T}
     return q
 end
 
-function evaluate_flux(p, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = nothing)
+function evaluate_flux(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = nothing) where {P}
     L = nfvm.ft_left
     R = nfvm.ft_right
 
@@ -22,7 +22,7 @@ function evaluate_flux(p, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = 
     return μ_l * q_l - μ_r * q_r
 end
 
-function nonlinear_flux_weights(p, nfvm::NFVMNonLinearDiscretization, ph::Int)
+function nonlinear_flux_weights(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int) where {P}
     r_l = compute_r(p, nfvm.ft_left, ph)
     r_r = -compute_r(p, nfvm.ft_right, ph)
     return nonlinear_flux_weights(r_l, r_r, nfvm.scheme)
@@ -56,7 +56,7 @@ function iszero_flux_weight(x::Jutul.ForwardDiff.Dual)
     return iszero_flux_weight(Jutul.ForwardDiff.value(x))
 end
 
-@inline function ntpfa_half_flux(p_l, p_r, p, disc, ph)
+@inline function ntpfa_half_flux(p_l, p_r, p::P, disc, ph) where {P}
     q = tpfa_flux(p_l, p_r, disc)
     # Add MPFA part
     r = compute_r(p, disc, ph)
@@ -64,7 +64,7 @@ end
     return (q, r)
 end
 
-@inline function ntpfa_half_flux(p_l, p_r, p, disc, ph, sgn)
+@inline function ntpfa_half_flux(p_l, p_r, p::P, disc, ph, sgn) where {P}
     q, r = ntpfa_half_flux(p_l, p_r, p, disc, ph)
     return (sgn * q, sgn * r)
 end
