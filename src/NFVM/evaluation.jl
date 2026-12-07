@@ -88,11 +88,24 @@ end
     return q
 end
 
+@inline function compute_r(p::F, hf::NFVMLinearDiscretization, ph::Int) where {F <: Function}
+    q = zero(p(hf.left, ph))
+    for (cell, coefficient) in hf.mpfa
+        q += p(cell, ph) * coefficient
+    end
+    return q
+end
+
 @inline function cell_pair_pressures(p::AbstractVector, hf, ph::Int)
     l, r = Jutul.cell_pair(hf)
     @inbounds p_l = p[l]
     @inbounds p_r = p[r]
     return (p_l, p_r)
+end
+
+@inline function cell_pair_pressures(p::F, hf, ph::Int) where {F <: Function}
+    left, right = Jutul.cell_pair(hf)
+    return (p(left, ph), p(right, ph))
 end
 
 Base.@propagate_inbounds @inline function cell_pair_pressures(p::AbstractMatrix, hf, ph::Int)

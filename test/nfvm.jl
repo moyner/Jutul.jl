@@ -212,6 +212,30 @@ end
     @test NFVM.evaluate_flux(Float32.(pressure), average, 1) === -4.0f0
 end
 
+@testset "NFVM callable fields preserve values and AD" begin
+    left = NFVM.NFVMLinearDiscretization(1, 2, -3.0, 1.0, [(3, 2.0)])
+    right = NFVM.NFVMLinearDiscretization(1, 2, -1.0, 4.0, [(4, -3.0)])
+    pressure = [10.0, 8.0, 7.0, 9.0]
+    for disc in (
+            NFVM.merge_to_avgmpfa(left, right),
+            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :ntpfa),
+            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :nmpfa),
+        )
+        array_flux(p) = NFVM.evaluate_flux(p, disc, 1)
+        callable_flux(p) = NFVM.evaluate_flux((cell, phase) -> p[cell], disc, 1)
+        @test callable_flux(pressure) == array_flux(pressure)
+        @test ForwardDiff.gradient(callable_flux, pressure) ≈ ForwardDiff.gradient(array_flux, pressure)
+        @test ForwardDiff.hessian(callable_flux, pressure) ≈ ForwardDiff.hessian(array_flux, pressure)
+        traced = Jutul.ST.create_advec(pressure)
+        @test Jutul.ST.value(callable_flux(traced)) == array_flux(pressure)
+        @test all(isfinite, ForwardDiff.hessian(callable_flux, zeros(4)))
+        phases = [pressure'; 2pressure']
+        @test NFVM.evaluate_flux((cell, phase) -> phases[phase, cell], disc, 2) == NFVM.evaluate_flux(phases, disc, 2)
+    end
+    fallback = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
+    @test NFVM.evaluate_flux((cell, phase) -> Float32(pressure[cell]), fallback, 1) === -4.0f0
+end
+
 @testset "NFVM affine fluxes on skew meshes" begin
     for dims in ((5, 5), (4, 4, 4))
         D = length(dims)
