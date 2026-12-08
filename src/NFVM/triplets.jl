@@ -44,9 +44,7 @@ function find_minimizing_basis_inner(l::SVector{3, Num_t}, all_t, print = false,
                 # @info "$i $j $k" α β γ
                 # @info "Vectors" t_i t_j t_k
                 if α ≥ ϵ && β ≥ ϵ && γ ≥ ϵ
-                    # Unit vectors require total positive weight at least one.
-                    # Minimize that total to avoid amplifying transverse samples.
-                    ijk_value = α + β + γ
+                    ijk_value = max(α, β, γ)
                     ijk = (i, j, k)
                     W = (α, β, γ)
                     if ijk_value ≤ 1 && stop_early
@@ -87,7 +85,7 @@ function find_minimizing_basis_inner(l::SVector{2, Num_t}, all_t, print = false,
             t_j = get_t(j)
             α, β = duo_coefficients(t_i, t_j, l)
             if α ≥ ϵ && β ≥ ϵ
-                ijk_value = α + β
+                ijk_value = max(α, β)
                 ijk = (i, j)
                 W = (α, β)
                 if ijk_value ≤ 1 && stop_early
