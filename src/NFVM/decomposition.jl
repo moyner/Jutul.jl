@@ -7,10 +7,19 @@ function get_half_face_normal(G, cell, face, normals, areas)
     return sgn * normals[face] * areas[face]
 end
 
-function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces = nothing, face_multipliers = nothing) where {D}
+function half_face_permeability(G, K, cell, face, multipliers)
+    permeability = K[cell]
+    if !isnothing(multipliers)
+        side = ifelse(G.faces.neighbors[face][1] == cell, 1, 2)
+        permeability *= multipliers[side, face]
+    end
+    return permeability
+end
+
+function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces = nothing, face_multipliers = nothing, half_face_multipliers = nothing, boundary_multipliers = nothing) where {D}
     # Vector we are going to decompose
     normal = get_half_face_normal(G, cell, face, normals, areas)
-    AKn = K[cell] * normal
+    AKn = half_face_permeability(G, K, cell, face, half_face_multipliers) * normal
     # Get local set of HAPs + weights
     cells = Int[]
     weights = Tuple{Float64, Float64}[]
@@ -31,19 +40,21 @@ function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_c
         end
         x_f = face_centroids[f]
         n_f = sgn * normals[f]
-        if !isnothing(closed_faces) && closed_faces[f]
-            hp = find_no_flow_point(K_self, x_self, x_f, n_f)
+        K_self_face = half_face_permeability(G, K, cell, f, half_face_multipliers)
+        K_other = half_face_permeability(G, K, other, f, half_face_multipliers)
+        zero_half = !isnothing(half_face_multipliers) && any(iszero, view(half_face_multipliers, :, f))
+        if (!isnothing(closed_faces) && closed_faces[f]) || zero_half
+            hp = find_no_flow_point(K_self_face, x_self, x_f, n_f)
             isnothing(hp) && continue
             other = cell
             w = (0.5, 0.5)
         else
-            K_other = K[other]
             x_other = cell_centroids[other]
             multiplier = 1.0
             if !isnothing(face_multipliers) && !ismissing(face_multipliers[f])
                 multiplier = face_multipliers[f]
             end
-            hp, w = find_harmonic_average_point(K_self, x_self, K_other, x_other, x_f, n_f; multiplier = multiplier)
+            hp, w = find_harmonic_average_point(K_self_face, x_self, K_other, x_other, x_f, n_f; multiplier = multiplier)
         end
         # @info "Harmonic point found" hp w
         push!(cells, other)
@@ -52,7 +63,11 @@ function ntpfa_decompose_half_face(G::UnstructuredMesh{D}, cell, face, K, cell_c
     end
     for bf in G.boundary_faces.cells_to_faces[cell]
         iszero(bnd_areas[bf]) && continue
-        hp = find_no_flow_point(K_self, x_self, bnd_face_centroids[bf], bnd_normals[bf])
+        K_boundary = K_self
+        if !isnothing(boundary_multipliers)
+            K_boundary *= boundary_multipliers[bf]
+        end
+        hp = find_no_flow_point(K_boundary, x_self, bnd_face_centroids[bf], bnd_normals[bf])
         isnothing(hp) && continue
         push!(cells, cell)
         push!(points, hp)
@@ -103,23 +118,17 @@ function remainder_trans(decomp, l, r, sgn = 1)
 end
 
 function two_point_trans(decomp, cell)
-    # @warn "Decomposing $cell"
-    for (k, v) in pairs(decomp)
-        # @info "$k" v
-    end
     T = 0.0
-    if decomp.self == cell
-        T += sum(decomp.self_weights .* decomp.triplet_weights)
-    end
     for (i, c) in enumerate(decomp.other_cells)
-        if c == cell
-            tw_i = decomp.triplet_weights[i]
-            cw_i = decomp.other_cells_weights[i]
-            # @info "Found self in other $cell" c i tw_i cw_i
-            T += tw_i * cw_i
+        weight = decomp.triplet_weights[i] * decomp.other_cells_weights[i]
+        if decomp.self == cell
+            if c != cell
+                T -= weight
+            end
+        elseif c == cell
+            T += weight
         end
     end
-    # @info "Final T = $T"
     return T
 end
 
@@ -135,14 +144,9 @@ function NFVMLinearDiscretization(decomp; left, right, multiplier = 1.0)
     t_l = two_point_trans(decomp, left)
     t_r = two_point_trans(decomp, right)
 
-    w_tot = -sum(decomp.triplet_weights)
-    if decomp.self == left
-        sgn = 1
-        t_l += w_tot
-    else
-        sgn = -1
-        t_r += w_tot
-    end
+    # Form pressure differences directly: subtracting the total basis weight
+    # loses weak connections when large no-flow terms cancel on the diagonal.
+    sgn = ifelse(decomp.self == left, 1, -1)
     sgn *= multiplier
     t_mpfa = remainder_trans(decomp, left, right, sgn)
     t_l *= sgn
@@ -190,11 +194,23 @@ function Jutul.subdiscretization(d::NFVMNonLinearDiscretization, subg, mapper::J
     return NFVMNonLinearDiscretization(left, right; scheme = d.scheme)
 end
 
+"""
+    ntpfa_decompose_faces(mesh, permeability, scheme = :avgmpfa; kwarg...)
+
+Construct multipoint face fluxes. Optional `half_face_multipliers` has size
+`(2, number_of_faces(mesh))` and scales the conductivity of each neighboring
+cell before harmonic reconstruction. `boundary_multipliers` similarly scales
+the conductivity at each boundary face. `decomposition_multipliers` supplies
+separate interface conductance modifiers. Any supplied `tpfa_trans` fallback
+must already include both the bulk and interface modifiers.
+"""
 function ntpfa_decompose_faces(
         G::UnstructuredMesh{D}, perm, scheme::Symbol = :avgmpfa;
         faces = 1:number_of_faces(G),
         tpfa_trans = missing,
         decomposition_multipliers = nothing,
+        half_face_multipliers = nothing,
+        boundary_multipliers = nothing,
         geometry = tpfv_geometry(G),
         extra_out = false
     ) where {D}
@@ -223,6 +239,14 @@ function ntpfa_decompose_faces(
     end
 
     nf = number_of_faces(G)
+    if !isnothing(half_face_multipliers)
+        @assert size(half_face_multipliers) == (2, nf)
+    end
+    if !isnothing(boundary_multipliers)
+        @assert length(boundary_multipliers) == length(bnd_areas)
+    end
+    # Half-face multipliers scale the bulk conductivity before constructing HAPs.
+    # Decomposition multipliers instead represent resistance at the interface.
     # A sealed face must be a no-flow boundary in every adjacent stencil.
     closed_faces = falses(nf)
     if !isnothing(decomposition_multipliers)
@@ -238,11 +262,12 @@ function ntpfa_decompose_faces(
     function ntpfa_trans_for_face(f)
         @assert f <= nf && f > 0 "Face $f not in range 1:$nf"
         l, r = G.faces.neighbors[f]
-        if closed_faces[f] || iszero(areas[f])
+        zero_half = !isnothing(half_face_multipliers) && any(iszero, view(half_face_multipliers, :, f))
+        if closed_faces[f] || iszero(areas[f]) || zero_half
             left_decompose = right_decompose = nothing
         else
-            left_decompose = ntpfa_decompose_half_face(G, l, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers)
-            right_decompose = ntpfa_decompose_half_face(G, r, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers)
+            left_decompose = ntpfa_decompose_half_face(G, l, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers, half_face_multipliers, boundary_multipliers)
+            right_decompose = ntpfa_decompose_half_face(G, r, f, K, cell_centroids, face_centroids, normals, areas, bnd_face_centroids, bnd_normals, bnd_areas, closed_faces, decomposition_multipliers, half_face_multipliers, boundary_multipliers)
         end
         multiplier = 1.0
         if !isnothing(decomposition_multipliers)
@@ -252,7 +277,7 @@ function ntpfa_decompose_faces(
             # A branch for handling fallback to TPFA scheme if something has
             # gone wrong in the decomposition.
             if ismissing(tpfa_trans)
-                (closed_faces[f] || iszero(areas[f])) || error("Unable to use fallback transmissibility if tpfa_trans keyword argument is defaulted.")
+                (closed_faces[f] || iszero(areas[f]) || zero_half) || error("Unable to use fallback transmissibility if tpfa_trans keyword argument is defaulted.")
                 T_fallback = 0.0
             else
                 T_fallback = tpfa_trans[f]

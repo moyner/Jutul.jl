@@ -481,3 +481,46 @@ end
         @test flux ≈ fallback
     end
 end
+
+@testset "NFVM cell-side conductivity scaling" begin
+    cartesian = CartesianMesh((5, 5), (5.0, 5.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4 * y, y)
+    end
+    nc = number_of_cells(mesh)
+    K = fill(@SMatrix([2.0 0.5; 0.5 1.0]), nc)
+    scaling = [0.1 + 0.1 * mod(c, 7) for c in 1:nc]
+    effective = K .* scaling
+    half_scaling = [scaling[c] for c in get_neighborship(mesh)]
+    boundary_scaling = scaling[mesh.boundary_faces.neighbors]
+    fallback = compute_face_trans(mesh, [2.0, 0.5, 1.0] .* reshape(scaling, 1, :))
+    pressure = 10.0 .+ sin.(1:nc)
+    for scheme in (:avgmpfa, :ntpfa)
+        scaled = NFVM.ntpfa_decompose_faces(
+            mesh, K, scheme; tpfa_trans = fallback,
+            half_face_multipliers = half_scaling, boundary_multipliers = boundary_scaling
+        )
+        direct = NFVM.ntpfa_decompose_faces(mesh, effective, scheme; tpfa_trans = fallback)
+        @test [NFVM.evaluate_flux(pressure, disc, 1) for disc in scaled] ≈
+            [NFVM.evaluate_flux(pressure, disc, 1) for disc in direct]
+    end
+end
+
+@testset "NFVM weak connections beside no-flow points" begin
+    for self in (1, 2), scaling in (1.0, 1.0e-12)
+        other = 3 - self
+        weak = scaling * 1.0e-20
+        decomp = (
+            self = self, self_weights = [0.5, 0.5],
+            other_cells_weights = [0.5, 0.5], other_cells = [self, other],
+            triplet_weights = [scaling, weak],
+        )
+        disc = NFVM.NFVMLinearDiscretization(decomp; left = 1, right = 2)
+        @test disc.T_left == -weak / 2
+        @test disc.T_right == weak / 2
+        @test NFVM.evaluate_flux([10.0, 10.0], disc, 1) == 0.0
+        @test NFVM.evaluate_flux([1.0, 2.0], disc, 1) == weak / 2
+    end
+end
