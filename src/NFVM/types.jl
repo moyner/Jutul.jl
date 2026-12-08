@@ -54,17 +54,40 @@ function Base.show(io::IO, ft::NFVMNonLinearDiscretization{T}) where {T}
 end
 
 """
-    merge_to_avgmpfa(a, b)
+    merge_to_avgmpfa(a, b; weighting = :arithmetic)
 
 Form the arithmetic mean of two linear half-face fluxes. This linear blend
 does not guarantee a discrete maximum principle: strong permeability contrasts
 can produce pressure overshoots or undershoots even with finite reconstructions.
+With `weighting = :transmissibility`, use the opposite half-face diagonal
+strength as the weight. This limits amplification across permeability contrasts
+while preserving a linear, conservative and linearly exact flux approximation.
+The weighted variant also has no discrete maximum-principle guarantee.
 """
-function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretization{T}) where {T}
-    function merge_in!(next, x)
+function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretization{T}; weighting = :arithmetic) where {T}
+    if weighting == :arithmetic
+        mu_left = mu_right = one(T) / 2
+    elseif weighting == :transmissibility
+        left_strength = abs(a.T_left)
+        right_strength = abs(b.T_right)
+        if iszero_flux_weight(left_strength) && iszero_flux_weight(right_strength)
+            mu_left = mu_right = one(T) / 2
+        elseif left_strength > right_strength
+            ratio = right_strength / left_strength
+            mu_right = inv(one(ratio) + ratio)
+            mu_left = ratio * mu_right
+        else
+            ratio = left_strength / right_strength
+            mu_left = inv(one(ratio) + ratio)
+            mu_right = ratio * mu_left
+        end
+    else
+        throw(ArgumentError("Unknown half-face weighting: $weighting"))
+    end
+    function merge_in!(next, x, weight)
         for el in x.mpfa
             c, v = el
-            v /= 2
+            v *= weight
             if haskey(next, c)
                 next[c] += v
             else
@@ -75,14 +98,17 @@ function merge_to_avgmpfa(a::NFVMLinearDiscretization{T}, b::NFVMLinearDiscretiz
     end
     l, r = Jutul.cell_pair(a)
     @assert (l, r) == Jutul.cell_pair(b)
-    next = Dict{Int, T}()
-    merge_in!(next, a)
-    merge_in!(next, b)
-    mpfa = Vector{Tuple{Int, T}}()
+    T_l = mu_left * a.T_left + mu_right * b.T_left
+    T_r = mu_left * a.T_right + mu_right * b.T_right
+    R = typeof(T_l)
+    next = Dict{Int, R}()
+    merge_in!(next, a, mu_left)
+    merge_in!(next, b, mu_right)
+    mpfa = Vector{Tuple{Int, R}}()
     for (c, v) in pairs(next)
-        push!(mpfa, (c, v))
+        if !iszero(v)
+            push!(mpfa, (c, v))
+        end
     end
-    T_l = (a.T_left + b.T_left) / 2
-    T_r = (a.T_right + b.T_right) / 2
     return NFVMLinearDiscretization(l, r, T_l, T_r, mpfa)
 end

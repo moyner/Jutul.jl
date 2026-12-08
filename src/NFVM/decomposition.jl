@@ -111,7 +111,9 @@ function remainder_trans(decomp, l, r, sgn = 1)
             tw_i = decomp.triplet_weights[i]
             cw_i = decomp.other_cells_weights[i]
             w_i = sgn * tw_i * cw_i
-            push!(out, (c, w_i))
+            if !iszero(w_i)
+                push!(out, (c, w_i))
+            end
         end
     end
     return out
@@ -217,7 +219,7 @@ function ntpfa_decompose_faces(
     geo = geometry
     areas = geo.areas
     Vec_t = SVector{D, Float64}
-    possible_schemes = (:mpfa, :avgmpfa, :ntpfa, :nmpfa, :test_tpfa)
+    possible_schemes = (:mpfa, :avgmpfa, :wavgmpfa, :ntpfa, :nmpfa, :test_tpfa)
     scheme in possible_schemes || throw(ArgumentError("Scheme must be one of $possible_schemes, was :$scheme"))
 
     normals = reinterpret(Vec_t, convert(Matrix{Float64}, geo.normals))
@@ -296,8 +298,9 @@ function ntpfa_decompose_faces(
             l_trans = NFVMLinearDiscretization(left_decompose; left = l, right = r, multiplier = multiplier)
             r_trans = NFVMLinearDiscretization(right_decompose; left = l, right = r, multiplier = multiplier)
         end
-        if scheme == :avgmpfa || scheme == :mpfa || scheme == :test_tpfa
-            disc = merge_to_avgmpfa(l_trans, r_trans)
+        if scheme in (:avgmpfa, :wavgmpfa, :mpfa, :test_tpfa)
+            weighting = ifelse(scheme == :wavgmpfa, :transmissibility, :arithmetic)
+            disc = merge_to_avgmpfa(l_trans, r_trans; weighting = weighting)
         else
             disc = NFVMNonLinearDiscretization(l_trans, r_trans, scheme)
         end

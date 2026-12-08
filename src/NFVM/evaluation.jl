@@ -1,9 +1,18 @@
 function evaluate_flux(p::P, hf::NFVMLinearDiscretization{T}, ph::Int) where {P, T}
     p_l, p_r = cell_pair_pressures(p, hf, ph)
-    T_l = hf.T_left
-    T_r = hf.T_right
-    q = tpfa_flux(p_l, p_r, hf) + compute_r(p, hf, ph)
+    q = linear_face_flux(p_l, p_r, p, hf, ph)
     return q
+end
+
+@inline function linear_face_flux(p_l, p_r, p::P, hf, ph) where {P}
+    # Reference the dominant diagonal. This removes cancellation of absolute
+    # pressures while retaining the weak two-point coefficient explicitly,
+    # including its AD derivative across large permeability contrasts.
+    if abs(hf.T_left) >= abs(hf.T_right)
+        return hf.T_right * (p_r - p_l) + compute_r(p, hf, ph, p_l)
+    else
+        return hf.T_left * (p_l - p_r) + compute_r(p, hf, ph, p_r)
+    end
 end
 
 function evaluate_flux(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = nothing) where {P}
@@ -57,10 +66,9 @@ function iszero_flux_weight(x::Jutul.ForwardDiff.Dual)
 end
 
 @inline function ntpfa_half_flux(p_l, p_r, p::P, disc, ph) where {P}
-    q = tpfa_flux(p_l, p_r, disc)
-    # Add MPFA part
+    q = linear_face_flux(p_l, p_r, p, disc, ph)
+    # Nonlinear weights still use the unshifted pressure remainder.
     r = compute_r(p, disc, ph)
-    q += r
     return (q, r)
 end
 
@@ -70,28 +78,28 @@ end
 end
 
 
-@inline function compute_r(p::AbstractVector{T}, hf::NFVMLinearDiscretization, ph::Int) where {T}
+@inline function compute_r(p::AbstractVector{T}, hf::NFVMLinearDiscretization, ph::Int, reference = zero(T)) where {T}
     q = zero(T)
     for i in 1:length(hf.mpfa)
         @inbounds c, T_c = hf.mpfa[i]
-        @inbounds q += p[c] * T_c
+        @inbounds q += (p[c] - reference) * T_c
     end
     return q
 end
 
-@inline function compute_r(p::AbstractMatrix{T}, hf::NFVMLinearDiscretization, ph::Int) where {T}
+@inline function compute_r(p::AbstractMatrix{T}, hf::NFVMLinearDiscretization, ph::Int, reference = zero(T)) where {T}
     q = zero(T)
     for i in 1:length(hf.mpfa)
         @inbounds c, T_c = hf.mpfa[i]
-        @inbounds q += p[ph, c] * T_c
+        @inbounds q += (p[ph, c] - reference) * T_c
     end
     return q
 end
 
-@inline function compute_r(p::F, hf::NFVMLinearDiscretization, ph::Int) where {F <: Function}
+@inline function compute_r(p::F, hf::NFVMLinearDiscretization, ph::Int, reference = zero(p(hf.left, ph))) where {F <: Function}
     q = zero(p(hf.left, ph))
     for (cell, coefficient) in hf.mpfa
-        q += p(cell, ph) * coefficient
+        q += (p(cell, ph) - reference) * coefficient
     end
     return q
 end
