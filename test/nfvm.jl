@@ -524,3 +524,23 @@ end
         @test NFVM.evaluate_flux([1.0, 2.0], disc, 1) == weak / 2
     end
 end
+
+@testset "NFVM avoids amplifying transverse basis vectors" begin
+    center = SVector(0.0, 0.0, 0.0)
+    target = SVector(1.0, 0.0, 0.0)
+    points = [
+        normalize(SVector(1.0, 1.0e-4, 1.0e-4)),
+        SVector(0.8, 0.6, 0.0),
+        SVector(0.8, 0.0, 0.6),
+        SVector(-0.2, -sqrt(0.48), -sqrt(0.48)),
+    ]
+    # A minimax objective discards the nearly aligned point and doubles the
+    # total weight. The unit-vector lower bound justifies early exit at one.
+    for stop_early in (false, true)
+        indices, weights = NFVM.find_minimizing_basis(center, target, points; stop_early = stop_early)
+        @test 1 in indices
+        @test all(>=(0), weights)
+        @test sum(weights) < 1.001
+        @test NFVM.reconstruct_l(indices, weights, center, points) ≈ target
+    end
+end
