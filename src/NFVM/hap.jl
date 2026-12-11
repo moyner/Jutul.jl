@@ -11,10 +11,8 @@ function find_harmonic_average_point(K_1, x_1, K_2, x_2, x_f, n_f; multiplier = 
     w_2 = λ_2 * d_1
     w_t = w_1 + w_2
     if 0 < multiplier < 1 && λ_1 > 0 && λ_2 > 0
-        # A reduced conductance adds series resistance at the interface.
-        # Its two pressure traces differ, so each half-face needs its own HAP.
-        # With s_i = d_i/λ_i, the added resistance is
-        # (1/multiplier - 1)*(s_1 + s_2).
+        # A reduced face multiplier gives different one-sided pressure traces.
+        # Reconstruct the trace on the current cell side of the interface.
         other_weight = multiplier * w_2 / w_t
         self_weight = 1 - other_weight
         avg_pt = self_weight * y_1 + other_weight * y_2 +

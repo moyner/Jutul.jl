@@ -15,7 +15,7 @@ end
     end
 end
 
-function evaluate_flux(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int; weights = nothing) where {P}
+function evaluate_flux(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int) where {P}
     L = nfvm.ft_left
     R = nfvm.ft_right
 
@@ -24,21 +24,7 @@ function evaluate_flux(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int; weights
     q_l, r_l = ntpfa_half_flux(p_l, p_r, p, L, ph)
     q_r, r_r = ntpfa_half_flux(p_l, p_r, p, R, ph, -1)
 
-    if isnothing(weights)
-        weights = nonlinear_flux_weights(r_l, r_r, nfvm.scheme)
-    end
-    μ_l, μ_r = weights
-    return μ_l * q_l - μ_r * q_r
-end
-
-function nonlinear_flux_weights(p::P, nfvm::NFVMNonLinearDiscretization, ph::Int) where {P}
-    r_l = compute_r(p, nfvm.ft_left, ph)
-    r_r = -compute_r(p, nfvm.ft_right, ph)
-    return nonlinear_flux_weights(r_l, r_r, nfvm.scheme)
-end
-
-function nonlinear_flux_weights(r_l, r_r, scheme::Symbol)
-    if scheme == :ntpfa
+    if nfvm.scheme == :ntpfa
         r_lw = r_l
         r_rw = r_r
     else
@@ -55,7 +41,7 @@ function nonlinear_flux_weights(r_l, r_r, scheme::Symbol)
         μ_r = r_lw / r_total
     end
 
-    return (μ_l, μ_r)
+    return μ_l * q_l - μ_r * q_r
 end
 
 iszero_flux_weight(x) = iszero(x)

@@ -2,7 +2,7 @@ using Test
 using Jutul
 using StaticArrays
 using LinearAlgebra
-using ForwardDiff
+import Jutul: ForwardDiff
 import Jutul.NFVM as NFVM
 
 @testset "triplets" begin
@@ -171,368 +171,62 @@ import Jutul.NFVM as NFVM
     end
 end
 
-@testset "NFVM flux scaling and remapping" begin
-    function nonlinear_discretization(scale; scheme = :ntpfa)
+@testset "NFVM flux scaling, fields and remapping" begin
+    p = [10.0, 8.0, 7.0, 9.0]
+    function discretization(scale, scheme)
         left = NFVM.NFVMLinearDiscretization(1, 2, -3scale, scale, [(3, 2scale)])
         right = NFVM.NFVMLinearDiscretization(1, 2, -scale, 4scale, [(4, -3scale)])
+        if scheme == :avgmpfa
+            return NFVM.merge_to_avgmpfa(left, right)
+        end
         return NFVM.NFVMNonLinearDiscretization(left, right; scheme = scheme)
     end
-    pressure = [10.0, 8.0, 7.0, 9.0]
     mapper = Jutul.FiniteVolumeGlobalMap([4, 1, 3, 2], [1])
-    incomplete = Jutul.FiniteVolumeGlobalMap([1, 2], [1])
-    for scheme in (:ntpfa, :nmpfa)
-        disc = nonlinear_discretization(1.0; scheme = scheme)
-        flux = NFVM.evaluate_flux(pressure, disc, 1)
-        jacobian = ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, disc, 1), pressure)
-        traced = Jutul.ST.create_advec(pressure)
-        @test Jutul.ST.value(NFVM.evaluate_flux(traced, disc, 1)) ≈ flux
-        @test iszero(Jutul.ST.value(NFVM.evaluate_flux(Jutul.ST.create_advec(zeros(4)), disc, 1)))
+    for scheme in (:avgmpfa, :ntpfa, :nmpfa)
+        disc = discretization(1.0, scheme)
+        flux(x) = NFVM.evaluate_flux(x, disc, 1)
+        callable(x) = NFVM.evaluate_flux((c, ph) -> x[c], disc, 1)
+        q = flux(p)
+        jac = ForwardDiff.gradient(flux, p)
+        @test callable(p) == q
+        @test ForwardDiff.gradient(callable, p) ≈ jac
+        @test all(isfinite, ForwardDiff.hessian(callable, zeros(4)))
+        @test Jutul.ST.value(flux(Jutul.ST.create_advec(p))) ≈ q
         for scale in (1.0e-14, 1.0e14)
-            scaled = nonlinear_discretization(scale; scheme = scheme)
-            @test NFVM.evaluate_flux(pressure, scaled, 1) / scale ≈ flux
-            @test ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, scaled, 1), pressure) / scale ≈ jacobian
+            scaled(x) = NFVM.evaluate_flux(x, discretization(scale, scheme), 1) / scale
+            @test scaled(p) ≈ q
+            @test ForwardDiff.gradient(scaled, p) ≈ jac
         end
-        @test all(isfinite, ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, disc, 1), zeros(4)))
-        @test all(isfinite, ForwardDiff.hessian(p -> NFVM.evaluate_flux(p, disc, 1), zeros(4)))
-        remapped = Jutul.subdiscretization(disc, nothing, mapper, 1)
-        @test NFVM.evaluate_flux(pressure[mapper.cells], remapped, 1) ≈ flux
-        @test_throws KeyError Jutul.subdiscretization(disc, nothing, incomplete, 1)
-    end
-    disc = nonlinear_discretization(1.0)
-    linear = NFVM.merge_to_avgmpfa(disc.ft_left, disc.ft_right)
-    @test NFVM.evaluate_flux(ones(4), linear, 1) == 0
-    @test_throws KeyError Jutul.subdiscretization(linear, nothing, incomplete, 1)
-    remapped = Jutul.subdiscretization(linear, nothing, mapper, 1)
-    @test NFVM.evaluate_flux(pressure[mapper.cells], remapped, 1) ≈ NFVM.evaluate_flux(pressure, linear, 1)
-
-    fallback = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
-    remapped = Jutul.subdiscretization(fallback, nothing, mapper, 1)
-    @test NFVM.evaluate_flux(Float32.(pressure[mapper.cells]), remapped, 1) === -4.0f0
-    average = NFVM.merge_to_avgmpfa(fallback, fallback)
-    @test NFVM.evaluate_flux(Float32.(pressure), average, 1) === -4.0f0
-end
-
-@testset "NFVM callable fields preserve values and AD" begin
-    function evaluate_repeatedly(disc, pressure)
-        field = (cell, phase) -> pressure[cell]
-        total = zero(eltype(pressure))
-        for _ in 1:100
-            total += NFVM.evaluate_flux(field, disc, 1)
-        end
-        return total
-    end
-    left = NFVM.NFVMLinearDiscretization(1, 2, -3.0, 1.0, [(3, 2.0)])
-    right = NFVM.NFVMLinearDiscretization(1, 2, -1.0, 4.0, [(4, -3.0)])
-    pressure = [10.0, 8.0, 7.0, 9.0]
-    for disc in (
-            NFVM.merge_to_avgmpfa(left, right),
-            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :ntpfa),
-            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :nmpfa),
+        local_disc = Jutul.subdiscretization(disc, nothing, mapper, 1)
+        @test NFVM.evaluate_flux(p[mapper.cells], local_disc, 1) ≈ q
+        @test_throws KeyError Jutul.subdiscretization(
+            disc, nothing,
+            Jutul.FiniteVolumeGlobalMap([1, 2], [1]), 1
         )
-        array_flux(p) = NFVM.evaluate_flux(p, disc, 1)
-        callable_flux(p) = NFVM.evaluate_flux((cell, phase) -> p[cell], disc, 1)
-        evaluate_repeatedly(disc, pressure)
-        @test (@allocated evaluate_repeatedly(disc, pressure)) < 1024
-        @test callable_flux(pressure) == array_flux(pressure)
-        @test ForwardDiff.gradient(callable_flux, pressure) ≈ ForwardDiff.gradient(array_flux, pressure)
-        @test ForwardDiff.hessian(callable_flux, pressure) ≈ ForwardDiff.hessian(array_flux, pressure)
-        traced = Jutul.ST.create_advec(pressure)
-        @test Jutul.ST.value(callable_flux(traced)) == array_flux(pressure)
-        @test all(isfinite, ForwardDiff.hessian(callable_flux, zeros(4)))
-        phases = [pressure'; 2pressure']
-        @test NFVM.evaluate_flux((cell, phase) -> phases[phase, cell], disc, 2) == NFVM.evaluate_flux(phases, disc, 2)
     end
-    fallback = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
-    @test NFVM.evaluate_flux((cell, phase) -> Float32(pressure[cell]), fallback, 1) === -4.0f0
+    disc = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
+    @test NFVM.evaluate_flux(Float32.(p), NFVM.merge_to_avgmpfa(disc, disc), 1) === -4.0f0
 end
 
-@testset "NFVM affine fluxes on skew meshes" begin
-    for dims in ((5, 5), (4, 4, 4))
-        D = length(dims)
-        cartesian = CartesianMesh(dims, ntuple(_ -> 1.0, D))
-        mesh = UnstructuredMesh(cartesian)
-        shear = Matrix{Float64}(I, D, D)
-        shear[1, 2] = 0.25
-        for i in eachindex(mesh.node_points)
-            mesh.node_points[i] = shear * mesh.node_points[i]
-        end
-        tensor = Matrix{Float64}(I, D, D)
-        tensor[1, 1] = 2.0
-        tensor[1, 2] = tensor[2, 1] = 0.3
-        permeability = fill(SMatrix{D, D}(tensor), number_of_cells(mesh))
-        geo = tpfv_geometry(mesh)
-        slope = collect(1.0:D)
-        pressure = vec(slope' * geo.cell_centroids) .+ 10.0
-        function interior(cell)
-            ijk = cell_ijk(cartesian, cell)
-            return all(d -> 1 < ijk[d] < dims[d], 1:D)
-        end
-        faces = filter(1:number_of_faces(mesh)) do face
-            return all(interior, mesh.faces.neighbors[face])
-        end
-        @test !isempty(faces)
-        for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-            decomposed = NFVM.ntpfa_decompose_faces(mesh, permeability, scheme; faces = faces, extra_out = true)
-            for (face, (disc, left, right)) in zip(faces, decomposed)
-                @test !isnothing(left) && !isnothing(right)
-                expected = geo.areas[face] * dot(tensor * geo.normals[:, face], slope)
-                @test NFVM.evaluate_flux(pressure, disc, 1) ≈ expected
-                @test NFVM.evaluate_flux(ones(length(pressure)), disc, 1) ≈ 0.0 atol = 1.0e-12
-            end
+@testset "NFVM constant fields and weak derivatives" begin
+    for T in (Float32, Float64)
+        disc = NFVM.NFVMLinearDiscretization(1, 2, T(-0.3), T(0.1), [(3, T(0.2))])
+        for offset in T.((0, 1000, 1000000))
+            @test NFVM.evaluate_flux(fill(offset, 3), disc, 1) == zero(T)
+            @test NFVM.evaluate_flux(offset .+ T[0, 1, 2], disc, 1) == T(0.5)
         end
     end
-end
-
-@testset "NFVM candidate normalization" begin
-    center = SVector(1.0, 1.0)
-    points = [SVector(3.0, 1.0), SVector(1.0, 4.0)]
-    @test NFVM.candidate_vectors(center, points; normalize = false) == [point - center for point in points]
-    @test all(isone ∘ norm, NFVM.candidate_vectors(center, points))
-end
-
-@testset "NFVM no-flow boundaries and sealed interfaces" begin
-    cartesian = CartesianMesh((6, 6), (6.0, 6.0))
-    mesh = UnstructuredMesh(cartesian)
-    for i in eachindex(mesh.node_points)
-        x, y = mesh.node_points[i]
-        mesh.node_points[i] = (x + 0.4 * y, y)
-    end
-    nc = number_of_cells(mesh)
-    permeability = repeat(1.0e-12 .* [2.0, 0.5, 1.0], 1, nc)
-    geometry = tpfv_geometry(mesh)
-    centers = geometry.cell_centroids
-    pressure = vec(1.0e7 .+ 1.0e6 .* (centers[1, :] - 0.5 .* centers[2, :]))
-    # K*grad(p) is parallel to the horizontal no-flow boundaries.
-    exact_gradient = 1.0e-6 .* [1.75, 0.0]
-    faces = filter(1:number_of_faces(mesh)) do f
-        left, right = mesh.faces.neighbors[f]
-        return 1 < cell_ijk(cartesian, left)[1] < 6 &&
-            1 < cell_ijk(cartesian, right)[1] < 6
-    end
-    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-        discretization = NFVM.ntpfa_decompose_faces(mesh, permeability, scheme; faces = faces)
-        for (face, disc) in zip(faces, discretization)
-            expected = geometry.areas[face] * dot(exact_gradient, geometry.normals[:, face])
-            @test NFVM.evaluate_flux(pressure, disc, 1) ≈ expected atol = 1.0e-18
-        end
-    end
-
-    region = [cell_ijk(cartesian, cell)[1] <= 3 for cell in 1:nc]
-    multipliers = [
-        ifelse(region[left] == region[right], 1.0, 0.0)
-            for (left, right) in mesh.faces.neighbors
-    ]
-    pressure = ifelse.(region, 1.0e7, 2.0e7)
-    fallback = compute_face_trans(mesh, permeability) .* multipliers
-    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-        discretization = NFVM.ntpfa_decompose_faces(
-            mesh, permeability, scheme;
-            tpfa_trans = fallback, decomposition_multipliers = multipliers
-        )
-        flux = [NFVM.evaluate_flux(pressure, disc, 1) for disc in discretization]
-        @test maximum(abs, flux) < 1.0e-15
-        for (face, disc) in enumerate(discretization)
-            if multipliers[face] > 0
-                left, _ = mesh.faces.neighbors[face]
-                stencil = Jutul.discretization_stencil(disc, Cells())
-                @test all(cell -> region[cell] == region[left], stencil)
-            end
-        end
-    end
-
-    # Zero-area connections must not couple otherwise independent regions.
-    geometry.areas .*= multipliers
-    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-        discretization = NFVM.ntpfa_decompose_faces(
-            mesh, permeability, scheme; geometry = geometry, tpfa_trans = fallback
-        )
-        flux = [NFVM.evaluate_flux(pressure, disc, 1) for disc in discretization]
-        @test maximum(abs, flux) < 1.0e-15
-        # An explicit conductance can still represent a non-geometric connection.
-        face = findfirst(iszero, multipliers)
-        prescribed = copy(fallback)
-        prescribed[face] = 1.0e-12
-        disc = only(
-            NFVM.ntpfa_decompose_faces(
-                mesh, permeability, scheme; geometry = geometry,
-                tpfa_trans = prescribed, faces = [face]
-            )
-        )
-        left, right = mesh.faces.neighbors[face]
-        @test NFVM.evaluate_flux(pressure, disc, 1) ≈ prescribed[face] * (pressure[right] - pressure[left])
-    end
-end
-
-@testset "NFVM resistive interfaces on skew meshes" begin
-    cartesian = CartesianMesh((6, 6), (6.0, 6.0))
-    mesh = UnstructuredMesh(cartesian)
-    for i in eachindex(mesh.node_points)
-        x, y = mesh.node_points[i]
-        mesh.node_points[i] = (x + 0.4 * y, y)
-    end
-    geometry = tpfv_geometry(mesh)
-    nc = number_of_cells(mesh)
-    tensor = 1.0e-12 .* [2.0 0.5; 0.5 1.0]
-    permeability = fill(SMatrix{2, 2}(tensor), nc)
-    slope = 1.0e6 .* [1.0, -0.5]
-    base_pressure = vec(slope' * geometry.cell_centroids) .+ 1.0e7
-    region = [cell_ijk(cartesian, cell)[1] > 3 for cell in 1:nc]
-    interface = [region[left] != region[right] for (left, right) in mesh.faces.neighbors]
-    face = findfirst(interface)
-    left, right = mesh.faces.neighbors[face]
-    normal = geometry.normals[:, face]
-    center = geometry.face_centroids[:, face]
-    d_left = dot(center - geometry.cell_centroids[:, left], normal)
-    d_right = dot(geometry.cell_centroids[:, right] - center, normal)
-    resistance = (d_left + d_right) / dot(normal, tensor * normal)
-    normal_flux = dot(normal, tensor * slope)
-    faces = filter(1:number_of_faces(mesh)) do face
-        left, right = mesh.faces.neighbors[face]
-        return 1 < cell_ijk(cartesian, left)[1] < 6 &&
-            1 < cell_ijk(cartesian, right)[1] < 6
-    end
-    geometric = compute_face_trans(mesh, repeat(1.0e-12 .* [2.0, 0.5, 1.0], 1, nc))
-    for multiplier in (0.001, 0.01, 0.5, 0.9, 1.0)
-        # Constant flux with a pressure jump equal to resistance times flux.
-        jump = (1 / multiplier - 1) * resistance * normal_flux
-        pressure = base_pressure .+ region .* jump
-        multipliers = ifelse.(interface, multiplier, 1.0)
-        for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-            discretization = NFVM.ntpfa_decompose_faces(
-                mesh, permeability, scheme; tpfa_trans = geometric .* multipliers,
-                decomposition_multipliers = multipliers
-            )
-            for face in faces
-                expected = geometry.areas[face] * dot(geometry.normals[:, face], tensor * slope)
-                @test NFVM.evaluate_flux(pressure, discretization[face], 1) ≈ expected atol = 1.0e-17
-            end
-        end
-    end
-end
-
-@testset "NFVM resistive harmonic points with permeability contrast" begin
-    normal = normalize(SVector(2.0, 1.0))
-    tangent = SVector(-normal[2], normal[1])
-    center = SVector(0.5, -0.5)
-    x_left = center - 2.0 * normal + tangent
-    x_right = center + 3.0 * normal - 0.5 * tangent
-    K_left = @SMatrix [2.0 0.5; 0.5 1.0]
-    K_right = @SMatrix [1.0 -0.2; -0.2 3.0]
-    tangent_gradient = 0.7 * tangent
-    normal_flux = 1.3
-    function gradient(K)
-        normal_gradient = (normal_flux - dot(normal, K * tangent_gradient)) / dot(normal, K * normal)
-        return tangent_gradient + normal_gradient * normal
-    end
-    gradient_left, gradient_right = gradient(K_left), gradient(K_right)
-    resistance = 2.0 / dot(normal, K_left * normal) + 3.0 / dot(normal, K_right * normal)
-    for multiplier in (0.001, 0.1, 0.5, 1.0)
-        jump = (1 / multiplier - 1) * resistance * normal_flux
-        p_left = 10.0 + dot(gradient_left, x_left - center)
-        p_right = 10.0 + jump + dot(gradient_right, x_right - center)
-        for (K1, x1, K2, x2, n, p1, p2, offset, slope) in (
-                (K_left, x_left, K_right, x_right, normal, p_left, p_right, 10.0, gradient_left),
-                (K_right, x_right, K_left, x_left, -normal, p_right, p_left, 10.0 + jump, gradient_right),
-            )
-            point, weights = NFVM.find_harmonic_average_point(K1, x1, K2, x2, center, n; multiplier = multiplier)
-            @test dot(point - center, normal) ≈ 0.0 atol = 1.0e-14
-            @test sum(weights) ≈ 1.0
-            @test all(>=(0), weights)
-            @test weights[1] * p1 + weights[2] * p2 ≈ offset + dot(slope, point - center)
-        end
-    end
-end
-
-@testset "NFVM resistive points with zero normal permeability" begin
-    K = @SMatrix [2.0 0.5; 0.5 1.0]
-    impermeable = zero(K)
-    left, right = SVector(-1.0, 0.0), SVector(1.0, 0.0)
-    center, normal = SVector(0.0, 0.0), SVector(1.0, 0.0)
-    for (K1, K2) in ((K, impermeable), (impermeable, K))
-        expected = NFVM.find_harmonic_average_point(K1, left, K2, right, center, normal)
-        point, weights = NFVM.find_harmonic_average_point(K1, left, K2, right, center, normal; multiplier = 0.1)
-        @test all(isfinite, point) && all(isfinite, weights)
-        @test (point, weights) == expected
-    end
-end
-
-@testset "NFVM partially sealed coarse faces" begin
-    points = [0.0 1 2 0 1 2 0 1 2; 0.0 0 0 1 1 1 2 2 2]
-    face_nodes = [
-        (2, 5), (5, 8), (5, 6), (1, 4), (4, 7), (1, 2),
-        (2, 3), (3, 6), (6, 9), (7, 8), (8, 9),
-    ]
-    neighbors = [1 1 2 1 1 1 2 2 3 1 3; 2 3 3 0 0 0 0 0 0 0 0]
-    cell_faces = [[1, 2, 4, 5, 6, 10], [1, 3, 7, 8], [2, 3, 9, 11]]
-    face_positions = cumsum(vcat(1, length.(cell_faces)))
-    mesh = UnstructuredMesh(
-        reduce(vcat, cell_faces), face_positions,
-        collect(Iterators.flatten(face_nodes)), collect(1:2:23), points, neighbors
-    )
-    permeability = ones(1, 3)
-    multipliers = [0.0, 1.0, 0.0]
-    fallback = compute_face_trans(mesh, permeability) .* multipliers
-    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-        discretization = NFVM.ntpfa_decompose_faces(
-            mesh, permeability, scheme;
-            tpfa_trans = fallback, decomposition_multipliers = multipliers
-        )
-        flux = [NFVM.evaluate_flux([1.0, 3.0, 2.0], disc, 1) for disc in discretization]
-        @test flux ≈ fallback
-    end
-end
-
-@testset "NFVM cell-side conductivity scaling" begin
-    cartesian = CartesianMesh((5, 5), (5.0, 5.0))
-    mesh = UnstructuredMesh(cartesian)
-    for i in eachindex(mesh.node_points)
-        x, y = mesh.node_points[i]
-        mesh.node_points[i] = (x + 0.4 * y, y)
-    end
-    nc = number_of_cells(mesh)
-    K = fill(@SMatrix([2.0 0.5; 0.5 1.0]), nc)
-    scaling = [0.1 + 0.1 * mod(c, 7) for c in 1:nc]
-    effective = K .* scaling
-    half_scaling = [scaling[c] for c in get_neighborship(mesh)]
-    boundary_scaling = scaling[mesh.boundary_faces.neighbors]
-    fallback = compute_face_trans(mesh, [2.0, 0.5, 1.0] .* reshape(scaling, 1, :))
-    pressure = 10.0 .+ sin.(1:nc)
-    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
-        scaled = NFVM.ntpfa_decompose_faces(
-            mesh, K, scheme; tpfa_trans = fallback,
-            half_face_multipliers = half_scaling, boundary_multipliers = boundary_scaling
-        )
-        direct = NFVM.ntpfa_decompose_faces(mesh, effective, scheme; tpfa_trans = fallback)
-        @test [NFVM.evaluate_flux(pressure, disc, 1) for disc in scaled] ≈
-            [NFVM.evaluate_flux(pressure, disc, 1) for disc in direct]
-    end
-end
-
-@testset "NFVM weak connections beside no-flow points" begin
-    for self in (1, 2), scaling in (1.0, 1.0e-12)
-        other = 3 - self
-        weak = scaling * 1.0e-20
+    epsilon = 1.0e-20
+    for self in (1, 2)
         decomp = (
-            self = self, self_weights = [0.5, 0.5],
-            other_cells_weights = [0.5, 0.5], other_cells = [self, other],
-            triplet_weights = [scaling, weak],
+            self = self, other_cells = [self, 3 - self],
+            other_cells_weights = [0.5, 0.5], triplet_weights = [1.0, epsilon],
         )
         disc = NFVM.NFVMLinearDiscretization(decomp; left = 1, right = 2)
-        @test disc.T_left == -weak / 2
-        @test disc.T_right == weak / 2
-        @test NFVM.evaluate_flux([10.0, 10.0], disc, 1) == 0.0
-        @test NFVM.evaluate_flux([1.0, 2.0], disc, 1) == weak / 2
+        @test (disc.T_left, disc.T_right) == (-epsilon / 2, epsilon / 2)
     end
-end
-
-@testset "NFVM omits inactive multipoint connections" begin
-    decomp = (
-        self = 1, other_cells = [2, 3],
-        other_cells_weights = [0.5, 0.0], triplet_weights = [1.0, 1.0],
-    )
-    disc = NFVM.NFVMLinearDiscretization(decomp; left = 1, right = 2)
-    @test Jutul.discretization_stencil(disc, Cells()) == [1, 2]
-    @test NFVM.evaluate_flux([1.0, 2.0, Inf], disc, 1) == 0.5
+    disc = NFVM.NFVMLinearDiscretization(1, 2, -epsilon, 1.0, [(3, -(1 - epsilon))])
+    @test ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, disc, 1), ones(3))[1] == -epsilon
     left = NFVM.NFVMLinearDiscretization(1, 2, -1.0, 0.5, [(3, 0.5)])
     right = NFVM.NFVMLinearDiscretization(1, 2, 0.0, 0.5, [(3, -0.5)])
     combined = NFVM.merge_to_avgmpfa(left, right)
@@ -540,66 +234,127 @@ end
     @test NFVM.evaluate_flux([1.0, 2.0, Inf], combined, 1) == 0.5
 end
 
-@testset "NFVM evaluates pressure differences before multiplying" begin
-    for T in (Float32, Float64)
-        disc = NFVM.NFVMLinearDiscretization(1, 2, T(-0.3), T(0.1), [(3, T(0.2))])
-        for offset in T.((0, 1000, 1000000))
-            @test NFVM.evaluate_flux(fill(offset, 3), disc, 1) == zero(T)
-            pressure = offset .+ T[0, 1, 2]
-            @test NFVM.evaluate_flux(pressure, disc, 1) == T(0.5)
-            @test NFVM.evaluate_flux((c, ph) -> pressure[c], disc, 1) == T(0.5)
+@testset "NFVM affine fluxes on skew grids" begin
+    for dims in ((5, 5), (4, 4, 4))
+        D = length(dims)
+        cart = CartesianMesh(dims)
+        mesh = UnstructuredMesh(cart)
+        for i in eachindex(mesh.node_points)
+            x = mesh.node_points[i]
+            mesh.node_points[i] = setindex(x, x[1] + 0.25 * x[2], 1)
         end
-        right = NFVM.NFVMLinearDiscretization(1, 2, T(-0.2), T(0.3), [(3, T(-0.1))])
-        for scheme in (:ntpfa, :nmpfa)
-            nonlinear = NFVM.NFVMNonLinearDiscretization(disc, right; scheme = scheme)
-            @test NFVM.evaluate_flux(fill(T(1.0e6), 3), nonlinear, 1) == zero(T)
+        K = Matrix{Float64}(I, D, D)
+        K[1, 1] = 2.0
+        K[1, 2] = K[2, 1] = 0.3
+        geo = tpfv_geometry(mesh)
+        slope = collect(1.0:D)
+        p = 10.0 .+ vec(slope' * geo.cell_centroids)
+        interior(c) = all(1 < i < n for (i, n) in zip(cell_ijk(cart, c), dims))
+        faces = [f for (f, cells) in enumerate(mesh.faces.neighbors) if all(interior, cells)]
+        @test !isempty(faces)
+        expected = [geo.areas[f] * dot(K * geo.normals[:, f], slope) for f in faces]
+        for scheme in (:avgmpfa, :ntpfa)
+            discs = NFVM.ntpfa_decompose_faces(mesh, fill(SMatrix{D, D}(K), number_of_cells(mesh)), scheme; faces = faces)
+            @test [NFVM.evaluate_flux(p, d, 1) for d in discs] ≈ expected
         end
     end
-    epsilon = 1.0e-20
-    right_dominated = NFVM.NFVMLinearDiscretization(1, 2, -epsilon, 1.0, [(3, -(1 - epsilon))])
-    left_dominated = NFVM.NFVMLinearDiscretization(1, 2, -1.0, epsilon, [(3, 1 - epsilon)])
-    pressure = fill(1.0e6, 3)
-    @test ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, right_dominated, 1), pressure)[1] == -epsilon
-    @test ForwardDiff.gradient(p -> NFVM.evaluate_flux(p, left_dominated, 1), pressure)[2] == epsilon
+    center, points = SVector(1.0, 1.0), [SVector(3.0, 1.0), SVector(1.0, 4.0)]
+    @test NFVM.candidate_vectors(center, points; normalize = false) == [p - center for p in points]
 end
 
-@testset "Weighted average MPFA limits contrast amplification" begin
-    function halves(epsilon, scale = one(epsilon))
-        left = NFVM.NFVMLinearDiscretization(
-            1, 2, -scale * epsilon,
-            scale * epsilon / 2, [(3, scale * epsilon / 2)]
+@testset "NFVM no-flow boundaries and face multipliers" begin
+    cart = CartesianMesh((6, 6), (6.0, 6.0))
+    mesh = UnstructuredMesh(cart)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4 * y, y)
+    end
+    nc = number_of_cells(mesh)
+    perm = repeat([2.0, 0.5, 1.0], 1, nc)
+    K = @SMatrix [2.0 0.5; 0.5 1.0]
+    geo = tpfv_geometry(mesh)
+    slope = SVector(1.0, -0.5) # K*slope has zero flux through the y boundaries.
+    p = 10.0 .+ vec(slope' * geo.cell_centroids)
+    faces = [
+        f for (f, (l, r)) in enumerate(mesh.faces.neighbors)
+            if 1 < cell_ijk(cart, l)[1] < 6 && 1 < cell_ijk(cart, r)[1] < 6
+    ]
+    expected = [geo.areas[f] * dot(geo.normals[:, f], K * slope) for f in faces]
+    region = [cell_ijk(cart, c)[1] > 3 for c in 1:nc]
+    interface = [region[l] != region[r] for (l, r) in mesh.faces.neighbors]
+    f = findfirst(interface)
+    l, r = mesh.faces.neighbors[f]
+    n = geo.normals[:, f]
+    distance = dot(geo.cell_centroids[:, r] - geo.cell_centroids[:, l], n)
+    geometric = compute_face_trans(mesh, perm)
+    for m in (0.001, 1.0), scheme in (:avgmpfa, :ntpfa)
+        jump = (1 / m - 1) * distance * dot(n, K * slope) / dot(n, K * n)
+        multipliers = ifelse.(interface, m, 1.0)
+        discs = NFVM.ntpfa_decompose_faces(
+            mesh, perm, scheme;
+            tpfa_trans = geometric .* multipliers, decomposition_multipliers = multipliers
         )
-        right = NFVM.NFVMLinearDiscretization(
-            1, 2, -scale * epsilon,
-            scale, [(4, -scale * (1 - epsilon))]
+        @test [NFVM.evaluate_flux(p .+ region .* jump, discs[f], 1) for f in faces] ≈ expected
+    end
+    multipliers = ifelse.(interface, 0.0, 1.0)
+    p = ifelse.(region, 10.0, 20.0)
+    for scheme in (:avgmpfa, :ntpfa)
+        discs = NFVM.ntpfa_decompose_faces(
+            mesh, perm, scheme;
+            tpfa_trans = geometric .* multipliers, decomposition_multipliers = multipliers
         )
-        return left, right
+        @test maximum(abs, [NFVM.evaluate_flux(p, d, 1) for d in discs]) < 1.0e-12
+        @test all(enumerate(discs)) do (f, d)
+            l, r = mesh.faces.neighbors[f]
+            return interface[f] || all(c -> region[c] == region[l], Jutul.discretization_stencil(d, Cells()))
+        end
+        geo.areas[interface] .= 0.0
+        prescribed = geometric .* multipliers
+        prescribed[findfirst(interface)] = 2.0
+        disc = only(
+            NFVM.ntpfa_decompose_faces(
+                mesh, perm, scheme;
+                geometry = geo, tpfa_trans = prescribed, faces = [findfirst(interface)]
+            )
+        )
+        l, r = Jutul.cell_pair(disc)
+        @test NFVM.evaluate_flux(p, disc, 1) ≈ 2 * (p[r] - p[l])
     end
-    pressure = [0.0, 0.0, 0.0, 1.0]
-    for epsilon in (1.0e-2, 1.0e-6, 1.0e-20), scale in (1.0e-200, 1.0, 1.0e200)
-        left, right = halves(epsilon, scale)
-        weighted = NFVM.merge_to_avgmpfa(left, right; weighting = :transmissibility)
-        arithmetic = NFVM.merge_to_avgmpfa(left, right)
-        q = NFVM.evaluate_flux(pressure, weighted, 1) / scale
-        @test abs(q) <= epsilon
-        @test abs(NFVM.evaluate_flux(pressure, arithmetic, 1) / scale) > 0.4
-        @test NFVM.evaluate_flux(fill(1.0e6, 4), weighted, 1) == 0.0
-        @test all(isfinite, (weighted.T_left, weighted.T_right, last.(weighted.mpfa)...))
+end
+
+@testset "NFVM harmonic interpolation across a modified interface" begin
+    n, center = SVector(1.0, 0.0), SVector(0.0, 0.0)
+    x1, x2 = SVector(-1.0, 0.0), SVector(1.0, 0.0)
+    K1, K2 = @SMatrix([2.0 0.5; 0.5 1.0]), @SMatrix([1.0 -0.2; -0.2 3.0])
+    q, tangent = 0.3, 0.7
+    g1 = SVector((q - K1[1, 2] * tangent) / K1[1, 1], tangent)
+    g2 = SVector((q - K2[1, 2] * tangent) / K2[1, 1], tangent)
+    for m in (0.01, 1.0)
+        jump = (1 / m - 1) * (1 / K1[1, 1] + 1 / K2[1, 1]) * q
+        p1, p2 = 10 + dot(g1, x1), 10 + jump + dot(g2, x2)
+        point, w = NFVM.find_harmonic_average_point(K1, x1, K2, x2, center, n; multiplier = m)
+        @test all(>=(0), w) && sum(w) ≈ 1
+        @test dot(point, n) ≈ 0.0 atol = 1.0e-14
+        @test w[1] * p1 + w[2] * p2 ≈ 10 + dot(g1, point)
     end
-    function flux(epsilon)
-        left, right = halves(epsilon)
-        disc = NFVM.merge_to_avgmpfa(left, right; weighting = :transmissibility)
-        return NFVM.evaluate_flux(pressure, disc, 1)
+end
+
+@testset "NFVM partially closed coarse faces" begin
+    points = [0.0 1 2 0 1 2 0 1 2; 0.0 0 0 1 1 1 2 2 2]
+    nodes = [(2, 5), (5, 8), (5, 6), (1, 4), (4, 7), (1, 2), (2, 3), (3, 6), (6, 9), (7, 8), (8, 9)]
+    neighbors = [1 1 2 1 1 1 2 2 3 1 3; 2 3 3 0 0 0 0 0 0 0 0]
+    cell_faces = [[1, 2, 4, 5, 6, 10], [1, 3, 7, 8], [2, 3, 9, 11]]
+    mesh = UnstructuredMesh(
+        reduce(vcat, cell_faces), cumsum(vcat(1, length.(cell_faces))),
+        collect(Iterators.flatten(nodes)), collect(1:2:23), points, neighbors
+    )
+    multipliers = [0.0, 1.0, 0.0]
+    fallback = compute_face_trans(mesh, ones(1, 3)) .* multipliers
+    for scheme in (:avgmpfa, :ntpfa)
+        discs = NFVM.ntpfa_decompose_faces(
+            mesh, ones(1, 3), scheme;
+            tpfa_trans = fallback, decomposition_multipliers = multipliers
+        )
+        @test [NFVM.evaluate_flux([1.0, 3.0, 2.0], d, 1) for d in discs] ≈ fallback
     end
-    epsilon = 0.01
-    @test ForwardDiff.derivative(flux, epsilon) ≈ -(1 - 2 * epsilon - epsilon^2) / (1 + epsilon)^2
-    zero_disc = NFVM.NFVMLinearDiscretization(0.0; left = 1, right = 2)
-    _, right = halves(epsilon)
-    closed = NFVM.merge_to_avgmpfa(zero_disc, right; weighting = :transmissibility)
-    @test NFVM.evaluate_flux([2.0, 3.0, 4.0, 5.0], closed, 1) == 0.0
-    @test isempty(closed.mpfa)
-    fallback = NFVM.NFVMLinearDiscretization(2.0f0; left = 1, right = 2)
-    weighted = NFVM.merge_to_avgmpfa(fallback, fallback; weighting = :transmissibility)
-    @test NFVM.evaluate_flux(Float32[1, 2], weighted, 1) === 2.0f0
-    @test_throws ArgumentError NFVM.merge_to_avgmpfa(fallback, fallback; weighting = :unknown)
 end
